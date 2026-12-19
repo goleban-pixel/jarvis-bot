@@ -1,0 +1,9 @@
+{
+  "name": "jarvis-bot",
+  "version": "1.0.0",
+  "description": "J.A.R.V.I.S - TEBHOS sunucu asistani",
+  "type": "module",
+  "main": "bot.mjs",
+  "scripts": { "start": "node bot.mjs" },
+  "engines": { "node": ">=22" }
+}
