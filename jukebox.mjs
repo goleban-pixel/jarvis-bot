@@ -2,7 +2,12 @@
 // Node.js 22+, @livekit/rtc-node ve ffmpeg-static paketleriyle çalışır.
 // Token'ı bu dosyaya YAZMA. JUKEBOX_BOT_TOKEN adlı ortam değişkenine koy.
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const TOKEN = (process.env.JUKEBOX_BOT_TOKEN || '').trim().replace(/^Bot\s+/i, '');
 const KOK = process.env.TEBHOS_API || 'https://api.tebhos.com';
@@ -63,13 +68,15 @@ function djMi(s, uid, roller = []) {
 /* ───────────── Müzik kaynakları ───────────── */
 async function disVeri(u, baslik = {}) { const r = await fetch(u, { headers: { 'User-Agent': UA, Accept: 'application/json', ...baslik }, signal: AbortSignal.timeout(15000) }); if (!r.ok) throw Error(`${new URL(u).host} ${r.status}`); return r.json(); }
 const audius = async (yol, p = {}) => { const u = new URL(AUDIUS + yol); for (const k in p) u.searchParams.set(k, p[k]); u.searchParams.set('app_name', 'MultiverseJukebox'); return (await disVeri(u, AUDIUS_ANAHTAR ? { 'x-api-key': AUDIUS_ANAHTAR } : {})).data; };
+// Audius'un bildirdiği yedek sunucular, ilki cevap vermezse denenir
+function yedekler(m) { try { const u = new URL(m.url); return [u.href, ...(m.mirrors || []).map(h => { const y = new URL(h); return `${y.origin}${u.pathname}${u.search}`; })].filter(a => a.startsWith('https://')).slice(0, 4); } catch { return []; } }
 const audiusParca = t => t && t.is_streamable !== false && !t.is_stream_gated && !t.is_delete && t.duration > 0 && t.duration < 14400
-  ? { tur: 'audius', id: t.id, ad: kisalt(t.title, 90), kim: kisalt(t.user?.name, 50), sure: t.duration } : null;
+  ? { tur: 'audius', id: t.id, ad: kisalt(t.title, 90), kim: kisalt(t.user?.name, 50), sure: t.duration, yedek: yedekler(t.stream) } : null;
 const audiusAra = async (q, n = 5) => (await audius('/tracks/search', { query: q }) || []).map(audiusParca).filter(Boolean).slice(0, n);
 async function audiusLink(l) { const d = await audius('/resolve', { url: l }); const p = (Array.isArray(d) ? d.flatMap(a => a.tracks || [a]) : [d]).map(audiusParca).filter(Boolean); return p; }
 async function radyoAra(q, n = 5) {
   const l = await disVeri(`${RADYO}/stations/search?name=${encodeURIComponent(q)}&order=clickcount&reverse=true&hidebroken=true&limit=20`);
-  const ad = new Set(); return l.filter(r => /^https?:\/\//.test(r.url_resolved) && !ad.has(sade(r.name)) && ad.add(sade(r.name))).slice(0, n).map(r => ({ tur: 'radyo', id: r.stationuuid, ad: kisalt(r.name, 90), kim: r.countrycode ? `Radyo (${r.countrycode})` : 'Radyo', sure: 0, url: r.url_resolved }));
+  const ad = new Set(); return l.filter(r => /^https?:\/\//.test(r.url_resolved) && !r.hls && !/\.(m3u8?|pls)(\?|$)/i.test(r.url_resolved) && !ad.has(sade(r.name)) && ad.add(sade(r.name))).slice(0, n).map(r => ({ tur: 'radyo', id: r.stationuuid, ad: kisalt(r.name, 90), kim: r.countrycode ? `Radyo (${r.countrycode})` : 'Radyo', sure: 0, url: r.url_resolved }));
 }
 // YouTube ve Spotify linkinin yalnızca adını (resmî oEmbed ile) öğrenir; sesi oradan çekmez, Audius'ta arar.
 const LINK = [[/^https?:\/\/((www|m|music)\.)?(youtube\.com\/(watch|shorts|live)|youtu\.be\/)/i, 'https://www.youtube.com/oembed?format=json&url='], [/^https?:\/\/open\.spotify\.com\/(intl-\w+\/)?track\//i, 'https://open.spotify.com/oembed?url=']];
@@ -109,7 +116,11 @@ const EFEKT = {
 /* ───────────── Ses bağlantısı (LiveKit) ───────────── */
 let rtc = null, FFMPEG = process.env.FFMPEG || 'ffmpeg', rtcHata = null;
 try { rtc = await import(process.env.JUKEBOX_RTC || '@livekit/rtc-node'); } catch (e) { rtcHata = e.message; }
-if (!process.env.FFMPEG) try { FFMPEG = (await import('ffmpeg-static')).default || FFMPEG; } catch {}
+// Ses çözücüyü sırayla dene, gerçekten çalışan ilkini kullan
+let ffmpegVar = false;
+for (const al of process.env.FFMPEG ? [() => FFMPEG] : [async () => (await import('ffmpeg-static')).default, async () => (await import('@ffmpeg-installer/ffmpeg')).default.path, () => 'ffmpeg']) {
+  try { const y = await al(); if (y && spawnSync(y, ['-version'], { timeout: 20000 }).status === 0) { FFMPEG = y; ffmpegVar = true; break; } } catch {}
+}
 const oynaticilar = new Map(), izinBekleyen = new Map(); // sunucu -> { cozum, red }
 
 function sesIzni(sid, kanal, baglanti) {
@@ -164,10 +175,29 @@ function kes(o) { o.kes = true; o.duraklat = false; o.uyan?.(); o.surec?.kill('S
 function bastan(o, sn) { o.yeniden = Math.max(0, sn); o.uyan?.(); o.surec?.kill('SIGKILL'); try { o.kaynak?.clearQueue(); } catch {} }
 const uyku = (o, ms) => new Promise(r => { const z = setTimeout(r, ms); o.uyan = () => { clearTimeout(z); r(); }; });
 function seviyeAyarla(b, ses) { const c = new Int16Array(b.length / 2), g = ses / 100; for (let i = 0; i < c.length; i++) { const v = b.readInt16LE(i * 2) * g; c[i] = v > 32767 ? 32767 : v < -32768 ? -32768 : v; } return c; }
+// Sesi Node indirir, ffmpeg yalnızca çözer. Bağlantı koparsa kaldığı bayttan sürer.
+class KaynakHata extends Error {}
+async function* indir(p, sinyal) {
+  let yer = 0, tekrar = 0; const adresler = [parcaAdresi(p), ...(p.yedek || [])]; let ai = 0;
+  for (;;) {
+    let r; try { r = await fetch(adresler[ai], { headers: { 'User-Agent': UA, ...(yer && { Range: `bytes=${yer}-` }), ...(p.tur === 'audius' && AUDIUS_ANAHTAR && { 'x-api-key': AUDIUS_ANAHTAR }) }, signal: sinyal }); } catch (e) { if (sinyal.aborted) return; if (ai < adresler.length - 1) { ai++; continue; } if (++tekrar > 3) throw new KaynakHata(`bağlantı: ${e.cause?.code || e.message}`); await bekle(1000 * tekrar); continue; }
+    if (r.status === 416 && yer) return; if (!r.ok || !r.body) { await r.body?.cancel().catch(() => {}); if (ai < adresler.length - 1) { ai++; continue; } if (r.status >= 500 && ++tekrar <= 3) { await bekle(1000 * tekrar); continue; } throw new KaynakHata(`${p.tur} ${r.status}`); }
+    if (/text\/html|application\/json/.test(r.headers.get('content-type') || '')) { await r.body.cancel().catch(() => {}); throw new KaynakHata(`${p.tur} ses yerine sayfa verdi`); }
+    let atla = yer && r.status !== 206 ? yer : 0; // sunucu Range desteklemiyorsa baştan gelen kısmı atla
+    try { for await (const v of r.body) { if (atla) { if (v.length <= atla) { atla -= v.length; continue; } const k = v.subarray(atla); atla = 0; yer += k.length; yield k; } else { yer += v.length; yield v; } } if (p.tur !== 'radyo') return; if (++tekrar > 5) return; await bekle(1000); yer = 0; }
+    catch (e) { if (sinyal.aborted) return; if (++tekrar > 5) throw new KaynakHata('bağlantı koptu'); await bekle(1000); if (p.tur === 'radyo') yer = 0; }
+  }
+}
 async function akit(o, p, bas) {
-  const ef = EFEKT[o.efekt], hiz = ef?.hiz || 1, u = parcaAdresi(p);
-  const arg = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'http,https,tcp,tls,crypto', '-user_agent', UA, '-rw_timeout', '15000000', '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', ...(bas && p.sure ? ['-ss', String(bas)] : []), '-i', u, '-vn', '-sn', '-dn', ...(ef ? ['-af', ef.f] : []), '-threads', '1', '-f', 's16le', '-ar', String(HIZ), '-ac', String(KANAL), 'pipe:1'];
-  const s = o.surec = spawn(FFMPEG, arg, { stdio: ['ignore', 'pipe', 'pipe'] }); let hata = '', n = 0, kalan = Buffer.alloc(0); s.stderr.on('data', d => { if (hata.length < 600) hata += d; }); s.on('error', e => { hata = e.message; s.stdout.destroy(); });
+  const ef = EFEKT[o.efekt], hiz = ef?.hiz || 1, iptal = new AbortController(); let hata = '', kHata = null, n = 0, kalan = Buffer.alloc(0), gecici = null; o.sebep = null;
+  if (!ffmpegVar) { o.sebep = 'ses çözücü kurulmamış'; return 'hata'; }
+  if (p.tur === 'dosya') { // mp4 gibi dosyalar baştan sona okunmadan çözülemez
+    gecici = path.join(os.tmpdir(), `juke-${process.pid}-${Date.now()}`);
+    try { let b = 0; await pipeline(Readable.from((async function* () { for await (const v of indir(p, iptal.signal)) { if ((b += v.length) > 60e6) throw new KaynakHata('dosya 60 MB sınırını aşıyor'); yield v; } })()), fs.createWriteStream(gecici)); } catch (e) { fs.rmSync(gecici, { force: true }); o.sebep = e instanceof KaynakHata ? e.message : 'dosya indirilemedi'; return 'hata'; }
+  }
+  const arg = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-protocol_whitelist', 'file,pipe', ...(bas && p.sure ? ['-ss', String(bas)] : []), '-i', gecici || 'pipe:0', '-vn', '-sn', '-dn', ...(ef ? ['-af', ef.f] : []), '-threads', '1', '-f', 's16le', '-ar', String(HIZ), '-ac', String(KANAL), 'pipe:1'];
+  const s = o.surec = spawn(FFMPEG, arg, { stdio: [gecici ? 'ignore' : 'pipe', 'pipe', 'pipe'] }); s.stderr.on('data', d => { if (hata.length < 600) hata += d; }); s.on('error', e => { hata = e.message; s.stdout.destroy(); });
+  if (!gecici) pipeline(Readable.from(indir(p, iptal.signal)), s.stdin).catch(e => { if (e instanceof KaynakHata) { kHata = e.message; s.stdin.destroy(); } });
   const birak = () => o.kes || o.yeniden !== null; o.konum = bas;
   try {
     disari: for await (const v of s.stdout) {
@@ -181,8 +211,8 @@ async function akit(o, p, bas) {
       kalan = kalan.subarray(i);
     }
   } catch (e) { if (!birak()) hata ||= e.message; }
-  s.kill('SIGKILL'); if (o.surec === s) o.surec = null; if (birak()) return 'kesildi';
-  if (n < 25) { console.error(`Çalınamadı (${p.tur} ${p.ad}):`, hata.trim().slice(0, 300) || 'ses gelmedi'); return 'hata'; }
+  iptal.abort(); s.kill('SIGKILL'); if (gecici) fs.rmSync(gecici, { force: true }); if (o.surec === s) o.surec = null; if (birak()) return 'kesildi';
+  if (n < 25) { o.sebep = kHata || (s.signalCode && s.signalCode !== 'SIGKILL' ? `ses çözücü çöktü (${s.signalCode})` : /Invalid data/.test(hata) ? 'ses biçimi tanınmadı' : 'ses gelmedi'); console.error(`Çalınamadı (${p.tur} ${p.ad}): ${o.sebep}.`, hata.trim().slice(0, 300)); return 'hata'; }
   await Promise.race([o.kaynak?.waitForPlayout?.().catch(() => {}), bekle(1000)]); return 'bitti';
 }
 const TEPKI = ['⏯️', '⏭️', '🔀', '🔁', '⏹️'];
@@ -200,7 +230,7 @@ async function dongu(o) {
       const ayni = o.simdi === p; if (o.simdi && !ayni && !o.geri) o.eskiler = [...(o.eskiler || []), o.simdi].slice(-20); o.geri = false; o.simdi = p; o.kes = false; o.yeniden = null; o.oy.clear(); if (p.id) o.gecmis = [...o.gecmis, p.id].slice(-60);
       if (!ayni) duyur(o, p).catch(e => console.error('Duyuru:', e.message)); if (p.tur === 'radyo' && !process.env.JUKEBOX_RADYO) fetch(`${RADYO}/url/${p.id}`, { headers: { 'User-Agent': UA } }).then(r => r.text()).catch(() => {});
       let bas = 0, sonuc; for (;;) { sonuc = await akit(o, p, bas); if (o.yeniden === null || o.kes) break; bas = o.yeniden; o.yeniden = null; }
-      if (sonuc === 'hata') { yolla(o.yazi, `😕 **${p.ad}** çalınamadı, geçiyorum.`).catch(() => {}); if (++o.hata >= 4) { o.sira = []; o.evren = null; o.hata = 0; yolla(o.yazi, 'Arka arkaya çalamadım, durdum. Birazdan tekrar deneyin.').catch(() => {}); } await bekle(500); continue; }
+      if (sonuc === 'hata') { yolla(o.yazi, `😕 **${p.ad}** çalınamadı, geçiyorum.\nSebep: ${o.sebep || 'bilinmiyor'}`).catch(() => {}); if (++o.hata >= 4) { o.sira = []; o.evren = null; o.hata = 0; yolla(o.yazi, 'Arka arkaya çalamadım, durdum. Birazdan tekrar deneyin.').catch(() => {}); } await bekle(500); continue; }
       o.hata = 0; if (o.tekrar === 'sarki' && sonuc === 'bitti') o.sira.unshift(p); else if (o.tekrar === 'sira' && !p.evren && !o.silindi) o.sira.push(p); o.silindi = false;
     }
   } finally { o.calisiyor = false; }
@@ -324,7 +354,7 @@ async function baglan() {
     else if (p.op === 9) { oturum = sira = null; setTimeout(tanit, 1000 + rnd(3000)); }
     else if (p.op === 12) { console.error('Ses isteği reddedildi:', p.d?.code); if (p.d?.code === 'VOICE_CHANNEL_FULL') for (const b of izinBekleyen.values()) b.red(new Uyari('Ses odası dolu, bana yer açar mısınız?')); }
     else if (p.op === 0) { if (p.s != null) sira = p.s;
-      if (p.t === 'READY') { clearTimeout(hazir); oturum = p.d.session_id; BEN = p.d.user; deneme = 0; durum = 'çalışıyor'; console.log(`✅ MULTIVERSE JUKEBOX hazır: ${BEN.username}, ${liste.length} komut${rtc ? '' : `\n❌ Ses paketi yüklenemedi: ${rtcHata}`}`); for (const o of oynaticilar.values()) { o.baglanti = null; yenidenBaglan(o, true).catch(() => {}); } }
+      if (p.t === 'READY') { clearTimeout(hazir); oturum = p.d.session_id; BEN = p.d.user; deneme = 0; durum = 'çalışıyor'; console.log(`✅ MULTIVERSE JUKEBOX hazır: ${BEN.username}, ${liste.length} komut${rtc ? '' : `\n❌ Ses paketi yüklenemedi: ${rtcHata}`}${ffmpegVar ? `\n✅ Ses çözücü hazır: ${path.basename(path.dirname(FFMPEG))}` : '\n❌ Ses çözücü (ffmpeg) kurulmamış.'}`); for (const o of oynaticilar.values()) { o.baglanti = null; yenidenBaglan(o, true).catch(() => {}); } }
       else if (p.t === 'RESUMED') { deneme = 0; durum = 'çalışıyor'; } else olay(p.t, p.d).catch(h => console.error(`Olay hatası (${p.t}):`, h?.message || h)); }
   };
 }

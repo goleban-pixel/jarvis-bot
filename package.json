@@ -1,6 +1,6 @@
 {
   "name": "jarvis-bot",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "type": "module",
   "main": "baslat.mjs",
   "scripts": { "start": "node baslat.mjs" },
@@ -8,5 +8,8 @@
   "dependencies": {
     "@livekit/rtc-node": "^1.2.2",
     "ffmpeg-static": "^5.3.0"
+  },
+  "optionalDependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0"
   }
 }
