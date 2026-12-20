@@ -555,6 +555,8 @@ komut(K2, 'ayarlar|durum', 'ayarlar', 'Sunucu ayarlarını gösterir', 'SUNUCU',
 
 /* ───────────── Otomatik koruma ───────────── */
 const KUFUR = new Set(['amk', 'aq', 'amq', 'orospu', 'siktir', 'sikerim', 'amcik', 'yarrak', 'gavat', 'pezevenk', 'oc', 'amina']);
+// Müzik botuna verilen tek linkli "!çal" komutları link engeline takılmaz
+const MUZIK_LINKI = /^!\s*(çal|cal|play)\s+https:\/\/((www|m|music)\.youtube\.com|youtu\.be|open\.spotify\.com|audius\.co)\/\S+$/i;
 const hizlar = new Map(), ihlaller = new Map();
 function bagirma(t) { const h = t.replace(/<[^>]*>|https?:\S+/g, '').match(/\p{L}/gu) || []; return h.length >= 12 && h.filter(c => c !== c.toLocaleLowerCase('tr')).length / h.length > 0.7; }
 // Engellere tekrar tekrar takılana uyarı puanı
@@ -567,7 +569,7 @@ async function ihlal(m, s, d, neden) {
 async function koruma(m, s, d, yetki) {
   const a = d.veri.ayar; if (yetki & (Y.MESAJ | Y.SUNUCU)) return false;
   const t = m.content || ''; let neden;
-  if (a.link && /(https?:\/\/|www\.)\S+|\b(discord\.gg|t\.me)\/\S+/i.test(t)) neden = 'burada link paylaşmak yasak';
+  if (a.link && !MUZIK_LINKI.test(t) && /(https?:\/\/|www\.)\S+|\b(discord\.gg|t\.me)\/\S+/i.test(t)) neden = 'burada link paylaşmak yasak';
   else if (a.davet && /(discord\.(gg|com\/invite)|tebhos\.[a-z.]+\/|t\.me|chat\.whatsapp\.com)\/?\S+/i.test(t)) neden = 'burada davet paylaşmak yasak';
   else if (a.caps && bagirma(t)) neden = 'lütfen bağırmadan yazalım';
   else if (a.kufur) { const l = a.kelime || []; if (sade(t).split(/[^a-z0-9]+/).some(k => KUFUR.has(k) || l.includes(k))) neden = 'lütfen dilimize dikkat edelim'; }
@@ -645,7 +647,7 @@ komut(K6, 'anket', 'anket [10dk] soru | seçenek | seçenek', 'Oylama başlatır
   const sn = Math.min(sureAl(x) || 600, 604800), p = x.args.join(' ').split('|').map(s => s.trim().slice(0, 150)).filter(Boolean); if (p.length < 3 || p.length > 10) dur('Örnek: `!jarvis anket 10dk Ne oynayalım? | Futbol | Yarış`');
   const is = { t: 'anket', k: x.cid, s: p[0], o: p.slice(1), v: {}, at: Date.now() + sn * 1000 }; isEkle(x.d, is);
   const b = await x.soyle(`📊 **${p[0]}**\n${p.slice(1).map((s, i) => `${i + 1}. ${s}`).join('\n')}\nOy vermek için aşağıdaki sayıya basın ya da \`!oy 1\` yazın. Süre: ${sureYaz(sn)}`);
-  is.mid = b.id; kaydet(x.d, true); for (let i = 0; i < is.o.length; i++) await tepkiEkle(x.cid, b.id, SAYI_EMOJI[i]);
+  is.mid = b.id; kaydet(x.d, true); for (let i = 0; i < is.o.length; i++) await tepkiEkle(x.cid, b.id, SAYI_EMOJI[i]).catch(e => console.error('Anket tepkisi:', e.message));
 });
 komut(K6, 'oy', 'oy 1', 'Ankete oy verir', null, async x => { const a = x.d.veri.is.find(i => i.t === 'anket' && i.k === x.cid), n = parseInt(x.args[0]); if (!a) dur('Burada süren bir anket yok efendim.'); if (!a.o[n - 1]) dur('Öyle bir seçenek yok efendim.'); a.v[x.uid] = n; kaydet(x.d); return x.yanit(`Oyunuz **${a.o[n - 1]}** için alındı efendim.`); });
 komut(K6, 'cekilis', 'çekiliş 10dk ödül', 'Çekiliş başlatır', 'SUNUCU', async x => { if (x.d.veri.is.some(i => i.t === 'cek' && i.k === x.cid)) dur('Bu kanalda zaten süren bir çekiliş var efendim.'); const sn = Math.min(sureAl(x) || 600, 2592000), o = x.args.join(' ').slice(0, 200); if (!o) dur('Ödül nedir efendim? Örnek: `!jarvis çekiliş 10dk VIP rolü`'); isEkle(x.d, { t: 'cek', k: x.cid, o, l: [], at: Date.now() + sn * 1000 }); return x.soyle(`🎉 **ÇEKİLİŞ: ${o}**\nKatılmak için \`!katıl\` yazın. Süre: ${sureYaz(sn)}`); });
